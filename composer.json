@@ -1,0 +1,30 @@
+{
+    "name": "clientloop/whmcs",
+    "description": "ClientLoop Payments for WHMCS",
+    "type": "project",
+    "license": "Apache-2.0",
+    "require": {
+        "php": ">=8.2",
+        "ext-curl": "*",
+        "ext-json": "*"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "ClientLoop\\Whmcs\\": "modules/gateways/clientloop/lib/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "ClientLoop\\Whmcs\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "sort-packages": true,
+        "platform": {
+            "php": "8.2.0"
+        }
+    }
+}

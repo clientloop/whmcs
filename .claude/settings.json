@@ -1,0 +1,12 @@
+{
+  "enabledMcpjsonServers": [
+    "context7",
+    "github",
+    "youtrack",
+    "dev"
+  ],
+  "enabledPlugins": {
+    "security-guidance@claude-plugins-official": true,
+    "code-simplifier@claude-plugins-official": true
+  }
+}
