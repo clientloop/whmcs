@@ -9,6 +9,7 @@ if (!defined('WHMCS')) {
 require_once __DIR__ . '/clientloop/autoload.php';
 
 use ClientLoop\Whmcs\GraphException;
+use ClientLoop\Whmcs\Redactor;
 use ClientLoop\Whmcs\Runtime\Charges;
 use ClientLoop\Whmcs\Runtime\Checkout;
 use ClientLoop\Whmcs\Runtime\Module;
@@ -69,9 +70,13 @@ function clientloop_remoteinput(array $params): string
 {
     try {
         $module = Module::fromParams($params);
+    } catch (RuntimeException $e) {
+        return clientloop_notice($e->getMessage());
+    }
+    try {
         return Checkout::html($module, $params);
     } catch (GraphException $e) {
-        logTransaction(Module::NAME, ['error' => $e->getMessage(), 'code' => $e->errorCode], 'Checkout not started');
+        $module->log('Checkout not started', ['error' => $e->getMessage(), 'code' => $e->errorCode]);
         return clientloop_notice('The payment form could not be loaded. Please try again shortly.');
     } catch (RuntimeException $e) {
         return clientloop_notice($e->getMessage());
@@ -82,6 +87,22 @@ function clientloop_notice(string $message): string
 {
     return '<style>#frmRemoteCardProcess iframe, .fieldgroup-remoteinput iframe { display: none; }</style>'
         . '<div class="alert alert-danger">' . htmlspecialchars($message) . '</div>';
+}
+
+/**
+ * WHMCS writes `rawdata` to the gateway log and shows `declinereason` to admins.
+ *
+ * @param array<string, mixed> $result
+ * @return array<string, mixed>
+ */
+function clientloop_result(array $result, ?Module $module): array
+{
+    foreach (['rawdata', 'declinereason'] as $key) {
+        if (isset($result[$key])) {
+            $result[$key] = $module !== null ? $module->clean($result[$key]) : Redactor::clean($result[$key]);
+        }
+    }
+    return $result;
 }
 
 function clientloop_remoteupdate(array $params): string
@@ -95,36 +116,41 @@ function clientloop_storeremote(array $params): array
     if (($params['action'] ?? '') !== 'delete' || $methodId === '') {
         return ['status' => 'success', 'gatewayid' => $methodId];
     }
+    $module = null;
     try {
         $module = Module::fromParams($params);
         $module->graph->deletePaymentMethod($module->orgId, $methodId);
     } catch (GraphException $e) {
         // Already gone at ClientLoop is the result that was asked for.
         if ($e->errorCode !== 'NOT_FOUND') {
-            return ['status' => 'error', 'rawdata' => ['error' => $e->getMessage(), 'code' => $e->errorCode]];
+            return clientloop_result(['status' => 'error', 'rawdata' => ['error' => $e->getMessage(), 'code' => $e->errorCode]], $module);
         }
     } catch (RuntimeException $e) {
-        return ['status' => 'error', 'rawdata' => $e->getMessage()];
+        return clientloop_result(['status' => 'error', 'rawdata' => $e->getMessage()], $module);
     }
     return ['status' => 'success', 'gatewayid' => $methodId];
 }
 
 function clientloop_capture(array $params): array
 {
+    $module = null;
     try {
-        return Charges::capture(Module::fromParams($params), $params);
+        $module = Module::fromParams($params);
+        return clientloop_result(Charges::capture($module, $params), $module);
     } catch (GraphException $e) {
-        return ['status' => 'declined', 'rawdata' => ['error' => $e->getMessage(), 'code' => $e->errorCode]];
+        return clientloop_result(['status' => 'declined', 'rawdata' => ['error' => $e->getMessage(), 'code' => $e->errorCode]], $module);
     } catch (RuntimeException $e) {
-        return ['status' => 'declined', 'rawdata' => $e->getMessage()];
+        return clientloop_result(['status' => 'declined', 'rawdata' => $e->getMessage()], $module);
     }
 }
 
 function clientloop_refund(array $params): array
 {
+    $module = null;
     try {
-        return Charges::refund(Module::fromParams($params), $params);
+        $module = Module::fromParams($params);
+        return clientloop_result(Charges::refund($module, $params), $module);
     } catch (RuntimeException $e) {
-        return ['status' => 'error', 'rawdata' => $e->getMessage()];
+        return clientloop_result(['status' => 'error', 'rawdata' => $e->getMessage()], $module);
     }
 }

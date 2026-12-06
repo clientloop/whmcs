@@ -69,6 +69,12 @@ final class Module
 
     public function log(string $status, mixed $data): void
     {
-        logTransaction(self::NAME, Redactor::clean($data, [$this->apiKey, ...$this->webhookSecrets]), $status);
+        logTransaction(self::NAME, $this->clean($data), (string) $this->clean($status));
+    }
+
+    /** Removes the configured secrets from anything bound for a log. */
+    public function clean(mixed $data): mixed
+    {
+        return Redactor::clean($data, [$this->apiKey, ...$this->webhookSecrets]);
     }
 }

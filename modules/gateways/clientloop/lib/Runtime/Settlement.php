@@ -6,6 +6,7 @@ namespace ClientLoop\Whmcs\Runtime;
 
 use ClientLoop\Whmcs\PaymentCheck;
 use ClientLoop\Whmcs\PaymentVerdict;
+use RuntimeException;
 use Throwable;
 use WHMCS\Database\Capsule;
 
@@ -17,11 +18,16 @@ use WHMCS\Database\Capsule;
  */
 final class Settlement
 {
+    // Between claiming a payment and WHMCS recording it there are only a few
+    // statements. A claim older than this with no transaction was interrupted.
+    private const STALE_CLAIM_SECONDS = 60;
+
     /**
      * @param int $waitSeconds how long to wait for ClientLoop to record a result the browser has already seen
-     * @return array{row: ?object, verdict: ?PaymentVerdict}
+     * @param string|null $paymentId the payment to apply, when a webhook named one. Otherwise the session's.
+     * @return array{row: ?object, verdict: ?PaymentVerdict, methodError: ?Throwable}
      */
-    public static function settleSession(Module $module, string $sessionId, int $waitSeconds = 0): array
+    public static function settleSession(Module $module, string $sessionId, int $waitSeconds = 0, ?string $paymentId = null): array
     {
         $row = Capsule::table(Schema::SESSIONS)
             ->where('environment', $module->environment->name)
@@ -29,7 +35,7 @@ final class Settlement
             ->where('session_id', $sessionId)
             ->first();
         if ($row === null) {
-            return ['row' => null, 'verdict' => null];
+            return ['row' => null, 'verdict' => null, 'methodError' => null];
         }
 
         $session = $module->graph->paymentSession($sessionId);
@@ -37,21 +43,29 @@ final class Settlement
             sleep(1);
             $session = $module->graph->paymentSession($sessionId);
         }
-        if ($session === null || ($session['orgId'] ?? null) !== $module->orgId || !self::hasResult($session)) {
-            return ['row' => $row, 'verdict' => null];
+        $settled = $session !== null && ($session['orgId'] ?? null) === $module->orgId && self::hasResult($session);
+        if (!$settled && $paymentId === null) {
+            return ['row' => $row, 'verdict' => null, 'methodError' => null];
         }
-
-        if (!empty($session['paymentMethodId']) && ($session['storePaymentMethodResult'] ?? null) === 'Stored') {
-            self::savePayMethod($module, $row, $session['paymentMethodId']);
-        }
+        $paymentId ??= $session['paymentId'] ?? null;
 
         $verdict = null;
-        if (!empty($session['paymentId'])) {
-            $verdict = self::applyPayment($module, $row, $session['paymentId']);
+        if (!empty($paymentId)) {
+            $verdict = self::applyPayment($module, $row, $paymentId);
         } elseif ($row->invoice_id === null) {
             self::touch($row, ['state' => 'done']);
         }
-        return ['row' => $row, 'verdict' => $verdict];
+
+        // After the payment, so a failure here cannot hold the payment back.
+        $methodError = null;
+        if ($settled && !empty($session['paymentMethodId']) && ($session['storePaymentMethodResult'] ?? null) === 'Stored') {
+            try {
+                self::savePayMethod($module, $row, $session['paymentMethodId']);
+            } catch (Throwable $e) {
+                $methodError = $e;
+            }
+        }
+        return ['row' => $row, 'verdict' => $verdict, 'methodError' => $methodError];
     }
 
     /** Applies a payment made through a session to its invoice, once. */
@@ -69,12 +83,11 @@ final class Settlement
             $row->currency,
             ['sessionId' => $row->session_id],
         );
-        if ($verdict !== PaymentVerdict::Mismatch) {
-            $state = match ($verdict) {
-                PaymentVerdict::Paid => 'done',
-                PaymentVerdict::Canceled => 'failed',
-                default => $row->state,
-            };
+        if ($verdict === PaymentVerdict::Paid) {
+            self::touch($row, ['payment_id' => $paymentId, 'state' => 'done']);
+        } elseif ($verdict !== PaymentVerdict::Mismatch && $row->state !== 'done') {
+            // An event for another payment must not undo a session already paid.
+            $state = $verdict === PaymentVerdict::Canceled ? 'failed' : $row->state;
             self::touch($row, ['payment_id' => $paymentId, 'state' => $state]);
         }
         return $verdict;
@@ -107,7 +120,7 @@ final class Settlement
             $module->log('Not applied: ' . $check['reason'], $context);
         } elseif ($verdict === PaymentVerdict::Paid) {
             $paymentId = (string) $payment['id'];
-            if (self::claim($paymentId, $invoiceId)) {
+            if (self::claim($paymentId, $invoiceId) || self::takeOver($paymentId, $invoiceId)) {
                 try {
                     addInvoicePayment($invoiceId, $paymentId, $amount, 0, Module::NAME);
                 } catch (Throwable $e) {
@@ -139,6 +152,40 @@ final class Settlement
         ]) === 1;
     }
 
+    /**
+     * Decides what an existing claim means. Usually the payment is already in
+     * WHMCS. If the request that claimed it stopped before WHMCS recorded it,
+     * the claim is taken over so the payment is not lost.
+     *
+     * @throws RuntimeException while another request may still be applying it
+     */
+    private static function takeOver(string $paymentId, int $invoiceId): bool
+    {
+        for ($waited = 0; ; $waited++) {
+            $recorded = Capsule::table('tblaccounts')
+                ->where('transid', $paymentId)
+                ->where('gateway', Module::NAME)
+                ->exists();
+            if ($recorded) {
+                return false;
+            }
+            $claim = Capsule::table(Schema::APPLIED)->where('payment_id', $paymentId)->first();
+            if ($claim === null) {
+                return self::claim($paymentId, $invoiceId);
+            }
+            if (strtotime((string) $claim->updated_at) <= time() - self::STALE_CLAIM_SECONDS) {
+                return Capsule::table(Schema::APPLIED)
+                    ->where('id', $claim->id)
+                    ->where('updated_at', $claim->updated_at)
+                    ->update(['invoice_id' => $invoiceId, 'updated_at' => date('Y-m-d H:i:s')]) === 1;
+            }
+            if ($waited >= 3) {
+                throw new RuntimeException('Payment ' . $paymentId . ' is being applied by another request.');
+            }
+            sleep(1);
+        }
+    }
+
     private static function savePayMethod(Module $module, object $row, string $paymentMethodId): void
     {
         $claimed = Capsule::table(Schema::SESSIONS)
@@ -165,7 +212,7 @@ final class Settlement
                 $expiry = '1299';
                 $description = trim(($bank['institutionName'] ?? 'Bank account') . ' ending ' . $last4);
             } else {
-                throw new \RuntimeException('Stored payment method has no card or bank account details.');
+                throw new RuntimeException('Stored payment method has no card or bank account details.');
             }
             createCardPayMethod(
                 (int) $row->client_id,
@@ -182,6 +229,7 @@ final class Settlement
         } catch (Throwable $e) {
             Capsule::table(Schema::SESSIONS)->where('id', $row->id)->update(['payment_method_id' => null]);
             $module->log('Payment method not saved: ' . $e->getMessage(), ['sessionId' => $row->session_id]);
+            throw $e;
         }
     }
 

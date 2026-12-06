@@ -16,11 +16,69 @@ use WHMCS\Database\Capsule;
 /** Charges and refunds made with no customer present. */
 final class Charges
 {
+    public const CURRENCY = 'USD';
+
+    // A webhook can arrive before the charge request that caused it returns.
+    private const IN_FLIGHT_SECONDS = 300;
+
     /**
      * @param array<string, mixed> $params what WHMCS passes to `_capture`
      * @return array{status: string, transid?: string, rawdata: mixed, declinereason?: string}
      */
     public static function capture(Module $module, array $params): array
+    {
+        return self::locked(
+            'charge',
+            (int) $params['invoiceid'],
+            static fn (): array => self::captureLocked($module, $params),
+            self::declined('Another charge for this invoice is in progress.'),
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $params what WHMCS passes to `_refund`
+     * @return array{status: string, transid?: string, rawdata: mixed}
+     */
+    public static function refund(Module $module, array $params): array
+    {
+        return self::locked(
+            'refund',
+            (int) $params['invoiceid'],
+            static fn (): array => self::refundLocked($module, $params),
+            ['status' => 'error', 'rawdata' => 'Another refund for this invoice is in progress.'],
+        );
+    }
+
+    /**
+     * Runs one charge or refund per invoice at a time. The cron and an admin
+     * can act on the same invoice together, and each would otherwise read the
+     * same last attempt and send its own request.
+     *
+     * @param callable(): array<string, mixed> $work
+     * @param array<string, mixed> $busy what to answer when another request holds the invoice
+     * @return array<string, mixed>
+     */
+    private static function locked(string $kind, int $invoiceId, callable $work, array $busy): array
+    {
+        $connection = Capsule::connection();
+        // Lock names are shared by every database on the server.
+        $name = 'clientloop:' . md5($connection->getDatabaseName() . '|' . $kind . '|' . $invoiceId);
+        $lock = $connection->selectOne('SELECT GET_LOCK(?, 0) AS held', [$name]);
+        if ((int) ($lock->held ?? 0) !== 1) {
+            return $busy;
+        }
+        try {
+            return $work();
+        } finally {
+            $connection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$name]);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     * @return array{status: string, transid?: string, rawdata: mixed, declinereason?: string}
+     */
+    private static function captureLocked(Module $module, array $params): array
     {
         $invoiceId = (int) $params['invoiceid'];
         $methodId = (string) ($params['gatewayid'] ?? '');
@@ -29,7 +87,7 @@ final class Charges
         if ($methodId === '') {
             return self::declined('No stored payment method.');
         }
-        if ($currency !== 'USD') {
+        if ($currency !== self::CURRENCY) {
             return self::declined('ClientLoop Payments accepts invoices in USD only.');
         }
         $fingerprint = ChargePolicy::fingerprint($methodId, $amount, $currency);
@@ -93,10 +151,10 @@ final class Charges
     }
 
     /**
-     * @param array<string, mixed> $params what WHMCS passes to `_refund`
+     * @param array<string, mixed> $params
      * @return array{status: string, transid?: string, rawdata: mixed}
      */
-    public static function refund(Module $module, array $params): array
+    private static function refundLocked(Module $module, array $params): array
     {
         $invoiceId = (int) $params['invoiceid'];
         $paymentId = (string) $params['transid'];
@@ -104,11 +162,20 @@ final class Charges
         $fingerprint = $paymentId . '|' . Money::toCents($amount);
 
         // Two equal part refunds of one payment are legitimate, so only an
-        // attempt whose outcome is unknown is repeated under its old key.
-        $last = self::lastAttempt($module, 'refund', $invoiceId);
-        $retry = $last !== null && $last->outcome === AttemptOutcome::Unknown->value && $last->fingerprint === $fingerprint;
-        $key = $retry ? $last->idempotency_key : ChargePolicy::newKey($invoiceId);
-        $attemptId = $retry ? (int) $last->id : self::recordAttempt($module, 'refund', $invoiceId, $key, $fingerprint, $amount, null, $paymentId);
+        // attempt whose outcome is unknown is repeated under its old key. It is
+        // looked for among all attempts: a different refund made since must not
+        // hide it.
+        $open = Capsule::table(Schema::ATTEMPTS)
+            ->where('environment', $module->environment->name)
+            ->where('org_id', $module->orgId)
+            ->where('kind', 'refund')
+            ->where('invoice_id', $invoiceId)
+            ->where('outcome', AttemptOutcome::Unknown->value)
+            ->where('fingerprint', $fingerprint)
+            ->orderBy('id', 'desc')
+            ->first();
+        $key = $open !== null ? $open->idempotency_key : ChargePolicy::newKey($invoiceId);
+        $attemptId = $open !== null ? (int) $open->id : self::recordAttempt($module, 'refund', $invoiceId, $key, $fingerprint, $amount, null, $paymentId);
 
         try {
             $refund = $module->graph->refundPayment($paymentId, $amount, $key, $key);
@@ -141,6 +208,29 @@ final class Charges
             ->where('kind', 'charge')
             ->where('payment_id', $paymentId)
             ->first();
+    }
+
+    /**
+     * True while a charge this install sent for the same stored method has
+     * not been answered, so the payment may be that charge's.
+     *
+     * @param array<string, mixed> $payment
+     */
+    public static function hasUnansweredCharge(Module $module, array $payment): bool
+    {
+        $methodId = (string) ($payment['paymentMethodId'] ?? '');
+        if ($methodId === '') {
+            return false;
+        }
+        return Capsule::table(Schema::ATTEMPTS)
+            ->where('environment', $module->environment->name)
+            ->where('org_id', $module->orgId)
+            ->where('kind', 'charge')
+            ->where('outcome', AttemptOutcome::Unknown->value)
+            ->whereNull('payment_id')
+            ->where('payment_method_id', $methodId)
+            ->where('updated_at', '>', date('Y-m-d H:i:s', time() - self::IN_FLIGHT_SECONDS))
+            ->exists();
     }
 
     /**

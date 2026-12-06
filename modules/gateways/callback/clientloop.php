@@ -52,7 +52,7 @@ try {
     $result = Settlement::settleSession($module, $sessionId, 8);
 } catch (Throwable $e) {
     $module->log('Return not completed: ' . $e->getMessage(), ['sessionId' => $sessionId]);
-    $result = ['row' => null, 'verdict' => null];
+    $result = ['row' => null, 'verdict' => null, 'methodError' => null];
 }
 
 $row = $result['row'];

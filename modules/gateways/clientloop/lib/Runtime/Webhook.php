@@ -6,6 +6,7 @@ namespace ClientLoop\Whmcs\Runtime;
 
 use ClientLoop\Whmcs\PaymentVerdict;
 use ClientLoop\Whmcs\WebhookSignature;
+use RuntimeException;
 use WHMCS\Database\Capsule;
 
 final class Webhook
@@ -59,8 +60,8 @@ final class Webhook
         // The event only names the payment. What is applied comes from reading it.
         $payment = $module->graph->payment($paymentId);
         if ($payment === null) {
-            $module->log('Webhook for a payment that could not be read', $event);
-            return;
+            // Thrown so the delivery is answered with an error and sent again.
+            throw new RuntimeException('Payment ' . $paymentId . ' could not be read.');
         }
 
         $attempt = Charges::attemptForPayment($module, $paymentId);
@@ -70,7 +71,7 @@ final class Webhook
                 $payment,
                 (int) $attempt->invoice_id,
                 $attempt->amount,
-                (string) ($payment['currency'] ?? ''),
+                Charges::CURRENCY,
                 ['paymentMethodId' => (string) $attempt->payment_method_id],
             );
             self::noteCanceled($module, $verdict, (int) $attempt->invoice_id, $event);
@@ -79,11 +80,19 @@ final class Webhook
 
         $sessionId = (string) ($payment['paymentSessionId'] ?? '');
         if ($sessionId !== '') {
-            $result = Settlement::settleSession($module, $sessionId);
+            // The session finds the invoice. The payment applied is the one
+            // this event names, which need not be the one the session reports.
+            $result = Settlement::settleSession($module, $sessionId, 0, $paymentId);
             if ($result['row'] !== null) {
                 self::noteCanceled($module, $result['verdict'], (int) $result['row']->invoice_id, $event);
+                if ($result['methodError'] !== null) {
+                    throw $result['methodError'];
+                }
                 return;
             }
+        }
+        if (Charges::hasUnansweredCharge($module, $payment)) {
+            throw new RuntimeException('Payment ' . $paymentId . ' may belong to a charge that has not been answered yet.');
         }
         $module->log('Webhook for a payment this WHMCS did not start', $event);
     }
