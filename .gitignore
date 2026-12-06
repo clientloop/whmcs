@@ -1,0 +1,7 @@
+.env
+/vendor/
+/.phpunit.cache/
+/dist/
+/dev/store/whmcs/
+/dev/store/certs/
+/PLAN.md
