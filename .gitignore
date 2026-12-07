@@ -1,4 +1,5 @@
 .env
+.env.*
 /vendor/
 /.phpunit.cache/
 /dist/

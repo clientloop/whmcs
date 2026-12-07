@@ -16,7 +16,10 @@ without the customer present.
 
 ## Install
 
-See [`INSTALL.md`](INSTALL.md).
+You need a ClientLoop account. If you do not have one, sign up at
+<https://clientloop.com/signup>.
+
+Then see [`INSTALL.md`](INSTALL.md).
 
 ## Layout
 
