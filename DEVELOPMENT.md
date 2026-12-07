@@ -4,6 +4,9 @@ How to work on the module. Merchants installing it should read
 [`INSTALL.md`](INSTALL.md) instead. The order of work and the open questions are
 in [`PLAN.md`](PLAN.md).
 
+ClientLoop's API, checkout component and webhooks are documented at
+<https://docs.clientloop.com>. The module uses only what is documented there.
+
 ## What you need
 
 - **Docker.** Lint and tests run in containers, so no local PHP or Composer is
